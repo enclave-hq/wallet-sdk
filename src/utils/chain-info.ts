@@ -242,6 +242,35 @@ export function getNativeChainId(slip44: number): number | string | null {
 }
 
 /**
+ * Normalize EVM or SLIP-44 id → SLIP-44 (ETH 1→60, BSC 56→714).
+ */
+export function normalizeToSlip44(chainId: number): number {
+  const fromEvm = getSlip44(chainId)
+  if (fromEvm != null) return fromEvm
+  const native = slip44ToNative(chainId)
+  if (native != null) return chainId
+  return chainId
+}
+
+/**
+ * Normalize EVM or SLIP-44 id → EVM native (ETH 60→1, BSC 714→56).
+ * Use for EIP-1193 wallet_switchEthereumChain / account.chainId.
+ */
+export function normalizeToEvmChainId(chainId: number): number {
+  const fromSlip = slip44ToNative(chainId)
+  if (typeof fromSlip === 'number') return fromSlip
+  if (CHAIN_INFO[chainId]) return chainId
+  return chainId
+}
+
+/**
+ * Chain metadata by SLIP-44 id.
+ */
+export function getChainInfoBySlip44Id(slip44: number): ChainInfo | undefined {
+  return Object.values(CHAIN_INFO).find((c) => c.slip44 === slip44)
+}
+
+/**
  * Get all supported chains (combines local and chain-utils data)
  */
 export function getAllChains(): ChainInfo[] {

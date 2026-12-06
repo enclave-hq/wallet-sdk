@@ -17,7 +17,12 @@ import {
 import { createUniversalAddress } from '../../utils/address/universal-address'
 import { formatEVMAddress } from '../../utils/address/evm-utils'
 import { ConnectionRejectedError, SignatureRejectedError, TransactionFailedError } from '../../core/errors'
-import { getChainInfo } from '../../utils/chain-info'
+import {
+  getChainInfo,
+  getChainInfoBySlip44Id,
+  normalizeToEvmChainId,
+  normalizeToSlip44,
+} from '../../utils/chain-info'
 
 /**
  * MetaMask Adapter
@@ -51,19 +56,22 @@ export class MetaMaskAdapter extends BrowserWalletAdapter {
         throw new ConnectionRejectedError(this.type)
       }
 
-      // Get current chain ID
+      // Get current chain ID (EIP-1193 always returns EVM native)
       const currentChainId = await provider.request({
         method: 'eth_chainId',
       })
-      const parsedChainId = parseInt(currentChainId, 16)
+      const parsedEvmChainId = parseInt(currentChainId, 16)
 
-      // If chain ID is specified and doesn't match, try to switch
-      if (chainId && chainId !== parsedChainId) {
-        await this.switchChain(chainId)
+      // Accept SLIP-44 or EVM for connect(chainId); switch with EVM only.
+      const targetEvm =
+        chainId != null ? normalizeToEvmChainId(chainId) : null
+      if (targetEvm != null && targetEvm !== parsedEvmChainId) {
+        await this.switchChain(targetEvm)
       }
 
-      const finalChainId = chainId || parsedChainId
-      const viemChain = this.getViemChain(finalChainId) as any
+      const finalEvm = targetEvm ?? parsedEvmChainId
+      const finalSlip44 = normalizeToSlip44(finalEvm)
+      const viemChain = this.getViemChain(finalEvm) as any
 
       // Create clients (need to specify chain to support writeContract)
       this.walletClient = createWalletClient({
@@ -73,7 +81,7 @@ export class MetaMaskAdapter extends BrowserWalletAdapter {
       })
 
       // Use our configured RPC nodes for read operations to avoid MetaMask internal RPC issues
-      const chainInfo = getChainInfo(finalChainId)
+      const chainInfo = getChainInfo(finalEvm) ?? getChainInfoBySlip44Id(finalSlip44)
       const primaryRpcUrl = chainInfo?.rpcUrls[0] // Use first (most reliable) RPC node
       
       this.publicClient = createPublicClient({
@@ -81,12 +89,12 @@ export class MetaMaskAdapter extends BrowserWalletAdapter {
         transport: primaryRpcUrl ? http(primaryRpcUrl) : custom(provider), // 优先使用我们的 RPC，降级到 MetaMask provider
       }) as any
 
-      // 创建账户信息
+      // Account.chainId = EVM (1/56); UniversalAddress = SLIP-44 (60/714).
       const address = formatEVMAddress(accounts[0])
       const account: Account = {
-        universalAddress: createUniversalAddress(finalChainId, address),
+        universalAddress: createUniversalAddress(finalSlip44, address),
         nativeAddress: address,
-        chainId: finalChainId,
+        chainId: finalEvm,
         chainType: ChainType.EVM,
         isActive: true,
       }
@@ -199,27 +207,30 @@ export class MetaMaskAdapter extends BrowserWalletAdapter {
   async switchChain(chainId: number): Promise<void> {
     // 在连接过程中允许切换链，不需要检查连接状态
     const provider = this.getBrowserProvider()
+    // EIP-1193 requires EVM native id (1/56), never SLIP-44 (60/714).
+    const evmChainId = normalizeToEvmChainId(chainId)
+    const slip44Id = normalizeToSlip44(evmChainId)
+    const chainInfo = getChainInfo(evmChainId) ?? getChainInfoBySlip44Id(slip44Id)
 
     try {
       await provider.request({
         method: 'wallet_switchEthereumChain',
-        params: [{ chainId: `0x${chainId.toString(16)}` }],
+        params: [{ chainId: `0x${evmChainId.toString(16)}` }],
       })
 
-      // 更新账户信息
+      // Account.chainId stays EVM; universalAddress stays SLIP-44.
       if (this.currentAccount) {
         const updatedAccount: Account = {
           ...this.currentAccount,
-          chainId,
-          universalAddress: createUniversalAddress(chainId, this.currentAccount.nativeAddress),
+          chainId: evmChainId,
+          universalAddress: createUniversalAddress(slip44Id, this.currentAccount.nativeAddress),
         }
         this.setAccount(updatedAccount)
-        this.emitChainChanged(chainId)
+        this.emitChainChanged(evmChainId)
       }
     } catch (error: any) {
       // 链不存在，尝试添加
       if (error.code === 4902) {
-        const chainInfo = getChainInfo(chainId)
         if (chainInfo) {
           await this.addChain({
             chainId: chainInfo.id,
@@ -229,9 +240,9 @@ export class MetaMaskAdapter extends BrowserWalletAdapter {
             blockExplorerUrls: chainInfo.blockExplorerUrls,
           })
           // 添加成功后再次尝试切换
-          await this.switchChain(chainId)
+          await this.switchChain(evmChainId)
         } else {
-          throw new Error(`Chain ${chainId} not supported`)
+          throw new Error(`Chain ${chainId} (EVM ${evmChainId}) not supported`)
         }
       } else {
         throw error
@@ -517,10 +528,12 @@ export class MetaMaskAdapter extends BrowserWalletAdapter {
       // 用户在已连接的账户之间切换
       const address = formatEVMAddress(accounts[0])
       console.log('[MetaMask] Account changed to:', address)
+      const evmChainId = normalizeToEvmChainId(this.currentAccount!.chainId)
+      const slip44Id = normalizeToSlip44(evmChainId)
       const account: Account = {
-        universalAddress: createUniversalAddress(this.currentAccount!.chainId, address),
+        universalAddress: createUniversalAddress(slip44Id, address),
         nativeAddress: address,
-        chainId: this.currentAccount!.chainId,
+        chainId: evmChainId,
         chainType: ChainType.EVM,
         isActive: true,
       }
@@ -533,16 +546,17 @@ export class MetaMaskAdapter extends BrowserWalletAdapter {
    * 处理链变化
    */
   private handleChainChanged = (chainIdHex: string) => {
-    const chainId = parseInt(chainIdHex, 16)
+    const evmChainId = parseInt(chainIdHex, 16)
+    const slip44Id = normalizeToSlip44(evmChainId)
 
     if (this.currentAccount) {
       const account: Account = {
         ...this.currentAccount,
-        chainId,
-        universalAddress: createUniversalAddress(chainId, this.currentAccount.nativeAddress),
+        chainId: evmChainId,
+        universalAddress: createUniversalAddress(slip44Id, this.currentAccount.nativeAddress),
       }
       this.setAccount(account)
-      this.emitChainChanged(chainId)
+      this.emitChainChanged(evmChainId)
     }
   }
 
@@ -559,10 +573,11 @@ export class MetaMaskAdapter extends BrowserWalletAdapter {
    * 获取 viem chain 配置（简化版）
    */
   private getViemChain(chainId: number): any {
-    const chainInfo = getChainInfo(chainId)
+    const evmChainId = normalizeToEvmChainId(chainId)
+    const chainInfo = getChainInfo(evmChainId) ?? getChainInfoBySlip44Id(normalizeToSlip44(evmChainId))
     if (chainInfo) {
       return {
-        id: chainId,
+        id: evmChainId,
         name: chainInfo.name,
         network: chainInfo.name.toLowerCase().replace(/\s+/g, '-'),
         nativeCurrency: chainInfo.nativeCurrency,
@@ -578,7 +593,7 @@ export class MetaMaskAdapter extends BrowserWalletAdapter {
 
     // 默认配置
     return {
-      id: chainId,
+      id: evmChainId,
       name: `Chain ${chainId}`,
       network: `chain-${chainId}`,
       nativeCurrency: {

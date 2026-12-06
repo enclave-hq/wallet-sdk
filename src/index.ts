@@ -94,9 +94,14 @@ export {
 export {
   CHAIN_INFO,
   getChainInfo,
+  getChainInfoBySlip44Id,
   getChainType,
+  getSlip44,
+  getNativeChainId,
   isEVMChain,
   isTronChain,
+  normalizeToEvmChainId,
+  normalizeToSlip44,
 } from './utils/chain-info'
 
 export type { ChainInfo } from './utils/chain-info'
