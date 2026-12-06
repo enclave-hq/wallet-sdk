@@ -55,6 +55,19 @@ export { WalletAdapter } from './adapters/base/wallet-adapter'
 export { BrowserWalletAdapter } from './adapters/base/browser-wallet-adapter'
 export { MetaMaskAdapter } from './adapters/evm/metamask'
 export { TronLinkAdapter } from './adapters/tron/tronlink'
+export {
+  scheduleRpc,
+  scheduleTronRpc,
+  throttleTronWeb,
+  rpcGate,
+  tronRpcGate,
+} from './adapters/tron/rpc-gate'
+export {
+  detectTronLinkInjector,
+  publishAfterTronLinkSign,
+  skipWalletBroadcastAfterSign,
+  tronTxLooksOnChain,
+} from './adapters/tron/tron-broadcast'
 export { EVMPrivateKeyAdapter } from './adapters/evm/private-key'
 
 // ===== Auth =====
@@ -123,6 +136,8 @@ export {
   hexToNumber,
   ensureHexPrefix,
   removeHexPrefix,
+  coerceWalletHexString,
+  asNonEmptyTrimmedString,
 } from './utils/hex'
 
 // ===== Default Export =====
