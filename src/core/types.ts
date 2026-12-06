@@ -108,13 +108,14 @@ export interface IWalletAdapter extends ISigner {
   currentAccount: Account | null
   
   // 连接管理
-  connect(chainId?: number): Promise<Account>
+  connect(chainId?: number | number[]): Promise<Account>
   disconnect(): Promise<void>
   isAvailable(): Promise<boolean>
   
   // 签名
   signMessage(message: string): Promise<string>
   signTransaction?(transaction: Transaction): Promise<string>
+  sendTransaction?(transaction: Transaction): Promise<string>
   signTypedData?(typedData: any): Promise<string>
   
   // 链切换（仅 EVM 支持）

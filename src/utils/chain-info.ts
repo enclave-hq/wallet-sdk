@@ -242,9 +242,36 @@ export function getNativeChainId(slip44: number): number | string | null {
 }
 
 /**
+ * Coerce connect/switch `chainId` args that callers may pass as `number[]`
+ * (e.g. web3front plan.chainIds [56,1] / [1,56]) into a single numeric id.
+ * Picks the first finite entry — preferred chain is always index 0 by plan.
+ */
+export function coerceSingleChainId(
+  chainId: number | number[] | string | null | undefined,
+): number | undefined {
+  if (chainId == null) return undefined
+  if (Array.isArray(chainId)) {
+    for (const entry of chainId) {
+      const n = typeof entry === 'number' ? entry : Number(entry)
+      if (Number.isFinite(n)) return n
+    }
+    return undefined
+  }
+  if (typeof chainId === 'number') {
+    return Number.isFinite(chainId) ? chainId : undefined
+  }
+  const n = Number(String(chainId).trim())
+  return Number.isFinite(n) ? n : undefined
+}
+
+/**
  * Normalize EVM or SLIP-44 id → SLIP-44 (ETH 1→60, BSC 56→714).
  */
 export function normalizeToSlip44(chainId: number): number {
+  // Hard map ETH / BSC EVM → SLIP-44 (authoritative for tip connect path).
+  if (chainId === 1) return 60
+  if (chainId === 56) return 714
+  if (chainId === 60 || chainId === 714) return chainId
   const fromEvm = getSlip44(chainId)
   if (fromEvm != null) return fromEvm
   const native = slip44ToNative(chainId)
@@ -257,6 +284,10 @@ export function normalizeToSlip44(chainId: number): number {
  * Use for EIP-1193 wallet_switchEthereumChain / account.chainId.
  */
 export function normalizeToEvmChainId(chainId: number): number {
+  // Hard map ETH / BSC SLIP-44 → EVM (and identity for EVM natives).
+  if (chainId === 60) return 1
+  if (chainId === 714) return 56
+  if (chainId === 1 || chainId === 56) return chainId
   const fromSlip = slip44ToNative(chainId)
   if (typeof fromSlip === 'number') return fromSlip
   if (CHAIN_INFO[chainId]) return chainId

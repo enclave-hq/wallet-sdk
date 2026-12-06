@@ -100,6 +100,7 @@ export {
   getNativeChainId,
   isEVMChain,
   isTronChain,
+  coerceSingleChainId,
   normalizeToEvmChainId,
   normalizeToSlip44,
 } from './utils/chain-info'

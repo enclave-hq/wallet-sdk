@@ -18,11 +18,13 @@ import { createUniversalAddress } from '../../utils/address/universal-address'
 import { formatEVMAddress } from '../../utils/address/evm-utils'
 import { ConnectionRejectedError, SignatureRejectedError, TransactionFailedError } from '../../core/errors'
 import {
+  coerceSingleChainId,
   getChainInfo,
   getChainInfoBySlip44Id,
   normalizeToEvmChainId,
   normalizeToSlip44,
 } from '../../utils/chain-info'
+import { toEip1193Quantity } from '../../utils/hex'
 
 /**
  * MetaMask Adapter
@@ -38,8 +40,10 @@ export class MetaMaskAdapter extends BrowserWalletAdapter {
 
   /**
    * Connect wallet
+   * Accepts a single EVM/SLIP-44 id or a preferred-first `number[]` from SPA plans
+   * (never pass the array through to wallet_switchEthereumChain — String([1,56]) === "1,56").
    */
-  async connect(chainId?: number): Promise<Account> {
+  async connect(chainId?: number | number[]): Promise<Account> {
     await this.ensureAvailable()
 
     try {
@@ -62,9 +66,10 @@ export class MetaMaskAdapter extends BrowserWalletAdapter {
       })
       const parsedEvmChainId = parseInt(currentChainId, 16)
 
-      // Accept SLIP-44 or EVM for connect(chainId); switch with EVM only.
+      // Coerce array → first id; accept SLIP-44 or EVM; switch with EVM only.
+      const rawTarget = coerceSingleChainId(chainId)
       const targetEvm =
-        chainId != null ? normalizeToEvmChainId(chainId) : null
+        rawTarget != null ? normalizeToEvmChainId(rawTarget) : null
       if (targetEvm != null && targetEvm !== parsedEvmChainId) {
         await this.switchChain(targetEvm)
       }
@@ -176,12 +181,15 @@ export class MetaMaskAdapter extends BrowserWalletAdapter {
       const tx = {
         from: this.currentAccount!.nativeAddress,
         to: transaction.to,
-        value: transaction.value ? `0x${BigInt(transaction.value).toString(16)}` : undefined,
+        value: toEip1193Quantity(transaction.value),
         data: transaction.data || '0x',
-        gas: transaction.gas ? `0x${BigInt(transaction.gas).toString(16)}` : undefined,
-        gasPrice: transaction.gasPrice && transaction.gasPrice !== 'auto' ? `0x${BigInt(transaction.gasPrice).toString(16)}` : undefined,
-        maxFeePerGas: transaction.maxFeePerGas ? `0x${BigInt(transaction.maxFeePerGas).toString(16)}` : undefined,
-        maxPriorityFeePerGas: transaction.maxPriorityFeePerGas ? `0x${BigInt(transaction.maxPriorityFeePerGas).toString(16)}` : undefined,
+        gas: toEip1193Quantity(transaction.gas),
+        gasPrice:
+          transaction.gasPrice && transaction.gasPrice !== 'auto'
+            ? toEip1193Quantity(transaction.gasPrice)
+            : undefined,
+        maxFeePerGas: toEip1193Quantity(transaction.maxFeePerGas),
+        maxPriorityFeePerGas: toEip1193Quantity(transaction.maxPriorityFeePerGas),
         nonce: transaction.nonce !== undefined ? `0x${transaction.nonce.toString(16)}` : undefined,
         chainId: transaction.chainId || this.currentAccount!.chainId,
       }
@@ -202,13 +210,59 @@ export class MetaMaskAdapter extends BrowserWalletAdapter {
   }
 
   /**
-   * 切换链
+   * Sign and broadcast via eth_sendTransaction (wallet popup).
+   * SPA WalletSignProvider calls useWallet().sendTransaction — must exist.
    */
-  async switchChain(chainId: number): Promise<void> {
+  async sendTransaction(transaction: any): Promise<string> {
+    this.ensureConnected()
+
+    try {
+      const provider = this.getBrowserProvider()
+
+      const tx = {
+        from: this.currentAccount!.nativeAddress,
+        to: transaction.to,
+        value: toEip1193Quantity(transaction.value),
+        data: transaction.data || '0x',
+        gas: toEip1193Quantity(transaction.gas),
+        gasPrice:
+          transaction.gasPrice && transaction.gasPrice !== 'auto'
+            ? toEip1193Quantity(transaction.gasPrice)
+            : undefined,
+        maxFeePerGas: toEip1193Quantity(transaction.maxFeePerGas),
+        maxPriorityFeePerGas: toEip1193Quantity(transaction.maxPriorityFeePerGas),
+        nonce: transaction.nonce !== undefined ? `0x${transaction.nonce.toString(16)}` : undefined,
+        chainId: `0x${normalizeToEvmChainId(transaction.chainId ?? this.currentAccount!.chainId).toString(16)}`,
+      }
+
+      const hash = await provider.request({
+        method: 'eth_sendTransaction',
+        params: [tx],
+      })
+
+      return hash as string
+    } catch (error: any) {
+      if (error.code === 4001) {
+        throw new SignatureRejectedError('Transaction was rejected by user')
+      }
+      throw error
+    }
+  }
+
+  /**
+   * 切换链
+   * Accepts EVM (1/56), SLIP-44 (60/714), or preferred-first `number[]` from SPA.
+   */
+  async switchChain(chainId: number | number[]): Promise<void> {
     // 在连接过程中允许切换链，不需要检查连接状态
     const provider = this.getBrowserProvider()
+    const rawId = coerceSingleChainId(chainId)
+    if (rawId == null) {
+      throw new Error(`Chain ${String(chainId)} (EVM ?) not supported`)
+    }
     // EIP-1193 requires EVM native id (1/56), never SLIP-44 (60/714).
-    const evmChainId = normalizeToEvmChainId(chainId)
+    // Hard map: ETH 60→1, BSC 714→56 (and identity for 1/56).
+    const evmChainId = normalizeToEvmChainId(rawId)
     const slip44Id = normalizeToSlip44(evmChainId)
     const chainInfo = getChainInfo(evmChainId) ?? getChainInfoBySlip44Id(slip44Id)
 
@@ -242,7 +296,7 @@ export class MetaMaskAdapter extends BrowserWalletAdapter {
           // 添加成功后再次尝试切换
           await this.switchChain(evmChainId)
         } else {
-          throw new Error(`Chain ${chainId} (EVM ${evmChainId}) not supported`)
+          throw new Error(`Chain ${rawId} (EVM ${evmChainId}) not supported`)
         }
       } else {
         throw error
