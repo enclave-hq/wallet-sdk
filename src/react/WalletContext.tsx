@@ -18,12 +18,15 @@ export interface WalletContextValue {
   isRestoring: boolean  // Whether connection is being restored
 
   // Methods
-  connect: (type: WalletType, chainId?: number) => Promise<Account>
+  connect: (type: WalletType, chainId?: number | number[]) => Promise<Account>
   connectAdditional: (type: WalletType, chainId?: number) => Promise<Account>
   disconnect: () => Promise<void>
+  /** Drop every connected family (EVM + TRON). Prefer over disconnect() for header logout. */
+  disconnectAll: () => Promise<void>
   switchPrimaryWallet: (chainType: ChainType) => Promise<Account>
   signMessage: (message: string) => Promise<string>
   signTransaction: (transaction: any) => Promise<string>
+  sendTransaction: (transaction: any) => Promise<string>
 }
 
 /**
@@ -53,8 +56,8 @@ export function WalletProvider({ children, walletManager: externalWalletManager 
     setConnectedWallets(walletManager.getConnectedWallets())
   }, [walletManager])
 
-  // Connect wallet
-  const connect = useCallback(async (type: WalletType, chainId?: number) => {
+  // Connect wallet (SPA may pass preferred-first number[] — manager/adapter coerce)
+  const connect = useCallback(async (type: WalletType, chainId?: number | number[]) => {
     const account = await walletManager.connect(type, chainId)
     setAccount(account)
     updateConnectedWallets()
@@ -62,8 +65,8 @@ export function WalletProvider({ children, walletManager: externalWalletManager 
   }, [walletManager, updateConnectedWallets])
 
   // Connect additional wallet
-  const connectAdditional = useCallback(async (type: WalletType, chainId?: number) => {
-    const account = await walletManager.connectAdditional(type, chainId)
+  const connectAdditional = useCallback(async (type: WalletType, chainId?: number | number[]) => {
+    const account = await walletManager.connectAdditional(type, chainId as number | undefined)
     updateConnectedWallets()
     return account
   }, [walletManager, updateConnectedWallets])
@@ -71,6 +74,12 @@ export function WalletProvider({ children, walletManager: externalWalletManager 
   // Disconnect wallet
   const disconnect = useCallback(async () => {
     await walletManager.disconnect()
+    setAccount(null)
+    updateConnectedWallets()
+  }, [walletManager, updateConnectedWallets])
+
+  const disconnectAll = useCallback(async () => {
+    await walletManager.disconnectAll()
     setAccount(null)
     updateConnectedWallets()
   }, [walletManager, updateConnectedWallets])
@@ -91,6 +100,10 @@ export function WalletProvider({ children, walletManager: externalWalletManager 
   // Sign transaction
   const signTransaction = useCallback(async (transaction: any) => {
     return walletManager.signTransaction(transaction)
+  }, [walletManager])
+
+  const sendTransaction = useCallback(async (transaction: any) => {
+    return walletManager.sendTransaction(transaction)
   }, [walletManager])
 
   // Auto-restore connection (only on mount)
@@ -166,9 +179,11 @@ export function WalletProvider({ children, walletManager: externalWalletManager 
     connect,
     connectAdditional,
     disconnect,
+    disconnectAll,
     switchPrimaryWallet,
     signMessage,
     signTransaction,
+    sendTransaction,
   }
 
   return <WalletContext.Provider value={value}>{children}</WalletContext.Provider>

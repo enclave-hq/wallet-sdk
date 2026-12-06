@@ -22,6 +22,7 @@ import {
   WalletNotAvailableError,
 } from './errors'
 import { EVMPrivateKeyAdapter } from '../adapters/evm/private-key'
+import { coerceWalletHexString } from '../utils/hex'
 
 /**
  * Wallet Manager
@@ -56,9 +57,10 @@ export class WalletManager extends TypedEventEmitter<WalletManagerEvents> {
   // ===== Connection Management =====
 
   /**
-   * Connect primary wallet
+   * Connect primary wallet.
+   * `chainId` may be a single id or preferred-first `number[]` from SPA connect plans.
    */
-  async connect(type: WalletType, chainId?: number): Promise<Account> {
+  async connect(type: WalletType, chainId?: number | number[]): Promise<Account> {
     const adapter = this.registry.getAdapter(type)
     if (!adapter) {
       throw new WalletNotAvailableError(type)
@@ -70,8 +72,8 @@ export class WalletManager extends TypedEventEmitter<WalletManagerEvents> {
       throw new WalletNotAvailableError(type)
     }
 
-    // Connect wallet
-    const account = await adapter.connect(chainId)
+    // Connect wallet (adapter coerces array → first EVM/SLIP id)
+    const account = await adapter.connect(chainId as number | undefined)
 
     // Set as primary wallet
     this.setPrimaryWallet(adapter)
@@ -93,7 +95,7 @@ export class WalletManager extends TypedEventEmitter<WalletManagerEvents> {
   /**
    * Connect additional wallet (without changing primary wallet)
    */
-  async connectAdditional(type: WalletType, chainId?: number): Promise<Account> {
+  async connectAdditional(type: WalletType, chainId?: number | number[]): Promise<Account> {
     const adapter = this.registry.getAdapter(type)
     if (!adapter) {
       throw new WalletNotAvailableError(type)
@@ -104,7 +106,7 @@ export class WalletManager extends TypedEventEmitter<WalletManagerEvents> {
       throw new WalletNotAvailableError(type)
     }
 
-    const account = await adapter.connect(chainId)
+    const account = await adapter.connect(chainId as number | undefined)
 
     // Add to connected wallet pool (without setting as primary)
     this.connectedWallets.set(adapter.chainType, adapter)
@@ -326,6 +328,44 @@ export class WalletManager extends TypedEventEmitter<WalletManagerEvents> {
     }
 
     return adapter.signTransaction(transaction)
+  }
+
+  /**
+   * Send transaction (sign + broadcast) with primary wallet
+   */
+  async sendTransaction(transaction: any): Promise<string> {
+    if (!this.primaryWallet) {
+      throw new WalletNotConnectedError()
+    }
+
+    if (!this.primaryWallet.sendTransaction) {
+      throw new Error(`sendTransaction not supported by ${this.primaryWallet.type}`)
+    }
+
+    return coerceWalletHexString(
+      await this.primaryWallet.sendTransaction(transaction),
+      'txHash',
+    )
+  }
+
+  /**
+   * Send transaction with wallet of specified chain type
+   */
+  async sendTransactionWithChainType(transaction: any, chainType?: ChainType): Promise<string> {
+    if (!chainType) {
+      return this.sendTransaction(transaction)
+    }
+
+    const adapter = this.connectedWallets.get(chainType)
+    if (!adapter) {
+      throw new WalletNotConnectedError(`Wallet for chain type ${chainType}`)
+    }
+
+    if (!adapter.sendTransaction) {
+      throw new Error(`sendTransaction not supported by ${adapter.type}`)
+    }
+
+    return coerceWalletHexString(await adapter.sendTransaction(transaction), 'txHash')
   }
 
   // ===== Chain Switching =====
