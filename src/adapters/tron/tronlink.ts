@@ -18,6 +18,74 @@ import {
 } from '../../core/types'
 import { createUniversalAddress } from '../../utils/address/universal-address'
 import { ConnectionRejectedError, SignatureRejectedError, TransactionFailedError } from '../../core/errors'
+import { detectTronLinkInjector, publishAfterTronLinkSign } from './tron-broadcast'
+
+/** SPA WalletSignProvider sends EVM-shaped `{ to, data, value, feeLimit }` for TRON too. */
+type TronSendTransactionRequest = {
+  to?: string
+  data?: string
+  value?: string | number | bigint
+  feeLimit?: number
+  chainId?: number
+}
+
+const TRC20_APPROVE_SELECTOR = '095ea7b3'
+const TRC20_APPROVE_FN = 'approve(address,uint256)'
+
+function tronCallValueSun(value: unknown): number {
+  if (value == null || value === '' || value === '0x' || value === '0x0') return 0
+  if (typeof value === 'bigint') {
+    if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error('TRON callValue out of safe integer range')
+    }
+    return Number(value)
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < 0) throw new Error('invalid TRON callValue')
+    return Math.floor(value)
+  }
+  const s = String(value).trim()
+  if (!s) return 0
+  if (/^\d+$/.test(s)) {
+    const n = Number(s)
+    if (!Number.isSafeInteger(n)) throw new Error('TRON callValue out of safe integer range')
+    return n
+  }
+  if (/^0x[0-9a-fA-F]+$/.test(s)) {
+    const n = BigInt(s)
+    if (n < 0n || n > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error('TRON callValue out of safe integer range')
+    }
+    return Number(n)
+  }
+  throw new Error('invalid TRON callValue')
+}
+
+function normalizeTronSendData(data: string): {
+  kind: 'rawParameter' | 'input'
+  functionSelector: string
+  rawParameter?: string
+  input?: string
+} {
+  const raw = (data || '0x').trim()
+  const hex = (raw.startsWith('0x') || raw.startsWith('0X') ? raw.slice(2) : raw).toLowerCase()
+  if (!hex) {
+    return { kind: 'input', functionSelector: '', input: '' }
+  }
+  if (!/^[0-9a-f]+$/.test(hex) || hex.length < 8) {
+    throw new Error('TRON calldata format invalid')
+  }
+  // Known TRC20 approve — TronWeb prefers function_selector + rawParameter.
+  if (hex.slice(0, 8) === TRC20_APPROVE_SELECTOR) {
+    return {
+      kind: 'rawParameter',
+      functionSelector: TRC20_APPROVE_FN,
+      rawParameter: hex.slice(8),
+    }
+  }
+  // Match web3front bridge-tron-send: TronWeb `input` keeps 0x prefix.
+  return { kind: 'input', functionSelector: '', input: `0x${hex}` }
+}
 
 /**
  * TronWeb 兼容钱包适配器
@@ -393,6 +461,115 @@ export class TronLinkAdapter extends BrowserWalletAdapter {
       
       throw new Error(`Failed to write contract: ${error.message}`)
     }
+  }
+
+  /**
+   * Sign and broadcast a contract call via TronWeb (wallet popup).
+   * SPA WalletSignProvider calls useWallet().sendTransaction — must exist
+   * (EVM MetaMaskAdapter eth_sendTransaction equivalent). Base WalletAdapter
+   * throws MethodNotSupportedError without this override.
+   */
+  async sendTransaction(transaction: any): Promise<string> {
+    this.ensureConnected()
+
+    try {
+      const tronWeb = this.getTronWeb()
+      if (
+        !tronWeb?.transactionBuilder?.triggerSmartContract ||
+        !tronWeb?.trx?.sign ||
+        !tronWeb?.trx?.sendRawTransaction
+      ) {
+        throw new Error('TronWeb TriggerSmartContract APIs unavailable — connect TronLink')
+      }
+
+      const req = transaction as TronSendTransactionRequest
+      const toRaw = String(req?.to ?? '').trim()
+      if (!toRaw) throw new Error('TRON sendTransaction missing to')
+      const owner = this.currentAccount!.nativeAddress
+      const contract = this.toTronBase58Address(tronWeb, toRaw)
+      const issuer = this.toTronBase58Address(tronWeb, owner)
+      const feeLimit =
+        typeof req.feeLimit === 'number' && req.feeLimit > 0 ? req.feeLimit : 150_000_000
+      const callValue = tronCallValueSun(req.value)
+      const mode = normalizeTronSendData(String(req.data ?? '0x'))
+
+      const built =
+        mode.kind === 'rawParameter'
+          ? await tronWeb.transactionBuilder.triggerSmartContract(
+              contract,
+              mode.functionSelector,
+              { feeLimit, callValue, rawParameter: mode.rawParameter },
+              [],
+              issuer,
+            )
+          : await tronWeb.transactionBuilder.triggerSmartContract(
+              contract,
+              '',
+              { feeLimit, callValue, input: mode.input },
+              [],
+              issuer,
+            )
+
+      if (!built?.transaction) {
+        const msg =
+          built?.result?.message || built?.result?.code || 'TronWeb triggerSmartContract returned no transaction'
+        throw new Error(String(msg))
+      }
+      if (built?.result?.result === false) {
+        throw new Error(String(built.result.message || built.result.code || 'triggerSmartContract failed'))
+      }
+
+      const signed = await tronWeb.trx.sign(built.transaction)
+      const txID = String(signed?.txID ?? '').trim()
+      if (!txID) throw new Error('TronLink signature missing txID')
+
+      await publishAfterTronLinkSign({
+        signedTxId: txID,
+        hasTronLink: detectTronLinkInjector(),
+        getTransaction: tronWeb.trx.getTransaction
+          ? (id: string) => tronWeb.trx.getTransaction(id)
+          : undefined,
+        sendRaw: () => tronWeb.trx.sendRawTransaction(signed),
+        waitMs: 800,
+      })
+
+      return txID
+    } catch (error: any) {
+      if (
+        error?.message?.includes('User rejected') ||
+        error?.message?.includes('Confirmation declined') ||
+        error?.code === 4001
+      ) {
+        throw new SignatureRejectedError('Transaction was rejected by user')
+      }
+      throw error instanceof Error ? error : new Error(String(error?.message || error))
+    }
+  }
+
+  /** Catalog / SPA may pass eth-hex `0x…`; TronWeb trigger needs Base58 `T…`. */
+  private toTronBase58Address(tronWeb: any, address: string): string {
+    const a = String(address ?? '').trim()
+    if (!a) throw new Error('empty TRON address')
+    if (/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(a)) return a
+    const fromHex = tronWeb?.address?.fromHex
+    if (typeof fromHex !== 'function') {
+      throw new Error('TronWeb.address.fromHex unavailable for eth-hex contract address')
+    }
+    let hex = a
+    if (hex.startsWith('0x') || hex.startsWith('0X')) {
+      hex = `41${hex.slice(2)}`
+    } else if (/^[0-9a-fA-F]{40}$/.test(hex)) {
+      hex = `41${hex}`
+    } else if (/^41[0-9a-fA-F]{40}$/i.test(hex)) {
+      // already 41-prefixed
+    } else {
+      throw new Error(`unsupported TRON address form: ${a.slice(0, 18)}`)
+    }
+    const out = fromHex(hex)
+    if (typeof out !== 'string' || !out.startsWith('T')) {
+      throw new Error(`TronWeb failed to convert address: ${a.slice(0, 18)}`)
+    }
+    return out
   }
 
   /**
