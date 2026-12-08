@@ -29,8 +29,18 @@ type TronSendTransactionRequest = {
   chainId?: number
 }
 
-const TRC20_APPROVE_SELECTOR = '095ea7b3'
-const TRC20_APPROVE_FN = 'approve(address,uint256)'
+/**
+ * Named selectors → function_selector + rawParameter (args only, no 4-byte sel).
+ * Vault depositWithIntentAndSend via bare `input` hits TronWeb local VM
+ * "CPU timeout for 'PUSH1'" on tip Mini; approve already used this path successfully.
+ */
+const TRON_CALLDATA_SELECTORS: Record<string, string> = {
+  '095ea7b3': 'approve(address,uint256)',
+  f50efe38: 'depositWithIntent(string,uint256,bytes32)',
+  '67802632': 'deposit(string,uint256,bytes32)',
+  '9f629052': 'depositAndSend(string,uint256,bytes32,bytes32,uint128)',
+  '594fcde9': 'depositWithIntentAndSend(string,uint256,bytes32,bytes32,uint128)',
+}
 
 function tronCallValueSun(value: unknown): number {
   if (value == null || value === '' || value === '0x' || value === '0x0') return 0
@@ -46,19 +56,13 @@ function tronCallValueSun(value: unknown): number {
   }
   const s = String(value).trim()
   if (!s) return 0
-  if (/^\d+$/.test(s)) {
-    const n = Number(s)
-    if (!Number.isSafeInteger(n)) throw new Error('TRON callValue out of safe integer range')
-    return n
+  // Hex quantity (SPA WalletSignProvider) or decimal sun string.
+  const n = /^0x[0-9a-fA-F]+$/.test(s) || /^\d+$/.test(s) ? BigInt(s) : null
+  if (n == null) throw new Error('invalid TRON callValue')
+  if (n < 0n || n > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error('TRON callValue out of safe integer range')
   }
-  if (/^0x[0-9a-fA-F]+$/.test(s)) {
-    const n = BigInt(s)
-    if (n < 0n || n > BigInt(Number.MAX_SAFE_INTEGER)) {
-      throw new Error('TRON callValue out of safe integer range')
-    }
-    return Number(n)
-  }
-  throw new Error('invalid TRON callValue')
+  return Number(n)
 }
 
 function normalizeTronSendData(data: string): {
@@ -75,11 +79,11 @@ function normalizeTronSendData(data: string): {
   if (!/^[0-9a-f]+$/.test(hex) || hex.length < 8) {
     throw new Error('TRON calldata format invalid')
   }
-  // Known TRC20 approve — TronWeb prefers function_selector + rawParameter.
-  if (hex.slice(0, 8) === TRC20_APPROVE_SELECTOR) {
+  const named = TRON_CALLDATA_SELECTORS[hex.slice(0, 8)]
+  if (named) {
     return {
       kind: 'rawParameter',
-      functionSelector: TRC20_APPROVE_FN,
+      functionSelector: named,
       rawParameter: hex.slice(8),
     }
   }
